@@ -44,6 +44,14 @@ android {''', 1)
     buildTypes {''', 1)
         s = re.sub(r'signingConfig\s*=\s*signingConfigs\.getByName\("debug"\)',
                    'signingConfig = if (keystorePropertiesFile.exists()) signingConfigs.getByName("release") else signingConfigs.getByName("debug")', s)
+    if 'checkReleaseBuilds' not in s:
+        # Android lint can crash on some plugin sources; it is not needed to build
+        s = s.replace('    buildTypes {', '''    lint {
+        checkReleaseBuilds = false
+        abortOnError = false
+    }
+
+    buildTypes {''', 1)
     kts.write_text(s)
     print('   patched build.gradle.kts')
 elif groovy.exists():
