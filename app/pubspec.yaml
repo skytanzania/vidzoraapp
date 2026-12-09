@@ -1,0 +1,44 @@
+name: vidzora
+description: VIDZORA AI STUDIO — create AI videos from text and photos.
+publish_to: 'none'
+version: 1.0.0+1
+
+environment:
+  sdk: '>=3.10.0 <4.0.0'
+
+dependencies:
+  flutter:
+    sdk: flutter
+  flutter_localizations:
+    sdk: flutter
+  http: ^1.2.2
+  provider: ^6.1.2
+  shared_preferences: ^2.3.2
+  image_picker: ^1.1.2
+  video_player: ^2.14.1
+  in_app_purchase: ^3.3.1
+  google_mobile_ads: ^9.2.0
+  share_plus: ^13.3.1
+  cross_file: ^0.3.4
+  gal: ^2.3.3
+  path_provider: ^2.1.4
+  url_launcher: ^6.3.0
+
+dev_dependencies:
+  flutter_test:
+    sdk: flutter
+  flutter_lints: ^5.0.0
+  flutter_launcher_icons: ^0.14.1
+
+flutter:
+  uses-material-design: true
+  assets:
+    - assets/
+
+flutter_launcher_icons:
+  android: true
+  ios: false
+  image_path: "assets/icon.png"
+  adaptive_icon_background: "#07060D"
+  adaptive_icon_foreground: "assets/icon_foreground.png"
+  min_sdk_android: 24

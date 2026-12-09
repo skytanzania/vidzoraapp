@@ -1,0 +1,78 @@
+name: Build Android (APK + AAB)
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: app
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+
+      - name: Flutter version
+        run: flutter --version
+
+      - name: Generate Android project, icons, analyze, test
+        run: bash setup_android.sh
+
+      - name: Release signing key (from repository secrets)
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          if [ -n "$KEYSTORE_BASE64" ]; then
+            echo "$KEYSTORE_BASE64" | base64 -d > android/app/upload.jks
+            printf 'storePassword=%s\nkeyPassword=%s\nkeyAlias=%s\nstoreFile=upload.jks\n' \
+              "$KEYSTORE_PASSWORD" "$KEY_PASSWORD" "$KEY_ALIAS" > android/key.properties
+            echo "Signing with your upload key."
+          else
+            echo "::warning::No signing secrets set. Building with the DEBUG key: the APK installs for testing, but Google Play will reject this AAB."
+          fi
+
+      - name: Build APK
+        run: flutter build apk --release --build-number=${{ github.run_number }}
+
+      - name: Build AAB (Google Play)
+        run: flutter build appbundle --release --build-number=${{ github.run_number }}
+
+      - name: Rename outputs
+        run: |
+          mkdir -p ../dist
+          cp build/app/outputs/flutter-apk/app-release.apk ../dist/VIDZORA-AI-STUDIO-build${{ github.run_number }}.apk
+          cp build/app/outputs/bundle/release/app-release.aab ../dist/VIDZORA-AI-STUDIO-build${{ github.run_number }}.aab
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: vidzora-android-build${{ github.run_number }}
+          path: dist/*
+
+      - name: Publish to GitHub Releases
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: build-${{ github.run_number }}
+          name: VIDZORA AI STUDIO build ${{ github.run_number }}
+          body: |
+            Automatic build from commit ${{ github.sha }}.
+            - **.apk** — install directly on a phone for testing.
+            - **.aab** — upload to Google Play Console (needs the signing secrets set, see README).
+          files: dist/*
