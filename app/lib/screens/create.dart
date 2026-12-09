@@ -290,7 +290,7 @@ class _CreateScreenState extends State<CreateScreen> {
             label: tr(context, 'generate'),
             icon: Icons.movie_creation_rounded,
             loading: _generating,
-            onPressed: ready ? () => _generate(model!) : null,
+            onPressed: ready ? () => _generate(model) : null,
             trailing: Container(
               padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
               decoration: BoxDecoration(color: Colors.black.withValues(alpha: 0.25), borderRadius: BorderRadius.circular(10)),

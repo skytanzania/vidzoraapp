@@ -1,8 +1,6 @@
 import 'dart:async';
 import 'dart:io';
-import 'dart:ui' show FontFeature;
 
-import 'package:cross_file/cross_file.dart';
 import 'package:flutter/material.dart';
 import 'package:gal/gal.dart';
 import 'package:http/http.dart' as http;
