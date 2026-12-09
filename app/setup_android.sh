@@ -44,6 +44,12 @@ android {''', 1)
     buildTypes {''', 1)
         s = re.sub(r'signingConfig\s*=\s*signingConfigs\.getByName\("debug"\)',
                    'signingConfig = if (keystorePropertiesFile.exists()) signingConfigs.getByName("release") else signingConfigs.getByName("debug")', s)
+    if 'isMinifyEnabled' not in s:
+        # R8 shrinking removed WorkManager's database class (used by AdMob) -> crash on launch.
+        s = re.sub(r'(signingConfig = if \(keystorePropertiesFile\.exists\(\)\)[^\n]*\n)',
+                   r'\1            isMinifyEnabled = false\n            isShrinkResources = false\n            proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")\n', s, count=1)
+        if 'isMinifyEnabled' not in s:
+            sys.exit('could not disable minify in build.gradle.kts')
     if 'checkReleaseBuilds' not in s:
         # Android lint can crash on some plugin sources; it is not needed to build
         s = s.replace('    buildTypes {', '''    lint {
@@ -62,6 +68,8 @@ elif groovy.exists():
 else:
     sys.exit('build.gradle not found')
 PY
+
+cp android_proguard_rules.pro android/app/proguard-rules.pro
 
 echo "==> Getting packages"
 flutter pub get

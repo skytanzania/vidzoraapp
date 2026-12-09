@@ -1,10 +1,9 @@
 name: Emulator check (launch APK, capture crash log)
 
 on:
-  push:
-    paths:
-      - '.github/workflows/emulator-check.yml'
-      - 'tools/emulator_check.sh'
+  workflow_run:
+    workflows: ["Build Android (APK + AAB)"]
+    types: [completed]
   workflow_dispatch:
     inputs:
       tag:
@@ -16,6 +15,7 @@ permissions:
 
 jobs:
   check:
+    if: github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
@@ -44,6 +44,11 @@ jobs:
           disable-animations: true
           emulator-options: -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none
           script: bash tools/emulator_check.sh
+
+      - name: Fail if the app crashed
+        run: |
+          if grep -q "FATAL EXCEPTION" full_logcat.txt; then echo "::error::App crashed on launch — see the log above"; exit 1; fi
+          echo "App launched and stayed open."
 
       - name: Publish screenshot and log
         if: always()
