@@ -1,7 +1,7 @@
 /// Change these before building a release.
 class AppConfig {
   /// Full URL of api.php on your server.
-  static const String apiBase = 'https://vidzora.skytanzania.co.tz/api.php';
+  static const String apiBase = 'https://vidzoraai.salesmaster.co.tz/api.php';
 
   /// Must match `version:` in pubspec.yaml (used for the forced-update check).
   static const String appVersion = '1.0.0';

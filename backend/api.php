@@ -19,7 +19,7 @@
 
 // ============================== CONFIG ======================================
 define('APP_NAME', 'VIDZORA AI STUDIO');
-define('BASE_URL', 'https://vidzora.skytanzania.co.tz');        // public URL of the folder holding api.php (no trailing slash)
+define('BASE_URL', 'https://vidzoraai.salesmaster.co.tz');        // public URL of the folder holding api.php (no trailing slash)
 
 define('DB_HOST', 'localhost');
 define('DB_NAME', 'vidzora');

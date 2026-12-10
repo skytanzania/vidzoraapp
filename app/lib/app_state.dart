@@ -82,7 +82,27 @@ class AppState extends ChangeNotifier {
       products = (j['products'] as List? ?? []).map((e) => ServerProduct.fromJson(e as Map<String, dynamic>)).toList();
       configError = null;
     } on ApiException catch (e) {
-      configError = e.code == 'maintenance' ? e.message : 'network';
+      if (e.isNetwork) {
+        configError = 'network';
+      } else if (e.code == 'maintenance') {
+        configError = e.message;
+      } else {
+        // Server answered but not with VIDZORA JSON (api.php missing, PHP or database error…)
+        configError = 'server:${e.status}:${e.message}';
+      }
+    }
+    notifyListeners();
+  }
+
+  /// "Retry" on the connection-error screen: reload config and the logged-in user.
+  Future<void> retry() async {
+    await loadConfig();
+    if (configError == null && api.token != null && user == null) {
+      try {
+        await refreshMe();
+      } on ApiException catch (e) {
+        if (e.isAuth) await _clearSession();
+      }
     }
     notifyListeners();
   }

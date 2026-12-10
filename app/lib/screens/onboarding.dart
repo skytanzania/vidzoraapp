@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 
 import '../app_state.dart';
+import '../config.dart';
 import '../l10n.dart';
 import '../theme.dart';
 import '../widgets/common.dart';
@@ -34,6 +35,16 @@ class ConfigErrorScreen extends StatelessWidget {
   const ConfigErrorScreen({super.key, required this.message});
   final String message;
 
+  String _text(BuildContext context) {
+    if (message == 'network') return tr(context, 'networkError');
+    if (message.startsWith('server:')) {
+      final parts = message.split(':');
+      final status = parts.length > 1 ? parts[1] : '';
+      return '${tr(context, 'error')} (HTTP $status)';
+    }
+    return message;
+  }
+
   @override
   Widget build(BuildContext context) {
     final st = context.read<AppState>();
@@ -44,9 +55,11 @@ class ConfigErrorScreen extends StatelessWidget {
           child: Column(mainAxisSize: MainAxisSize.min, children: [
             const Icon(Icons.wifi_off_rounded, size: 56, color: VZ.mute),
             const SizedBox(height: 16),
-            Text(message == 'network' ? tr(context, 'networkError') : message, textAlign: TextAlign.center, style: const TextStyle(fontSize: 16)),
+            Text(_text(context), textAlign: TextAlign.center, style: const TextStyle(fontSize: 16)),
+            const SizedBox(height: 10),
+            Text(AppConfig.apiBase, textAlign: TextAlign.center, style: const TextStyle(fontSize: 12, color: VZ.mute)),
             const SizedBox(height: 24),
-            SizedBox(width: 200, child: GradientButton(label: tr(context, 'retry'), onPressed: st.loadConfig)),
+            SizedBox(width: 200, child: GradientButton(label: tr(context, 'retry'), onPressed: st.retry)),
           ]),
         ),
       ),

@@ -29,13 +29,13 @@ Languages: English, Kiswahili, Français, Español, Português, العربية (
 
 Needs PHP 8.1+ with `pdo_mysql`, `curl`, `gd`, `openssl`, and HTTPS.
 
-1. Create a MySQL database and user in cPanel.
-2. Create a subdomain, e.g. `vidzora.skytanzania.co.tz`, and upload `backend/api.php` into its folder.
+1. Create a MySQL database and user in cPanel, then in phpMyAdmin **Import** `backend/vidzora_database.sql` (all 13 tables + starting models, products and settings). Optional: `api.php` also creates them itself on first run.
+2. Create the subdomain `vidzoraai.salesmaster.co.tz` (with SSL — AutoSSL / Let's Encrypt in cPanel) and upload `backend/api.php` into its folder.
 3. Edit the **CONFIG** block at the top of `api.php`:
 
 | Setting | What to put |
 |---|---|
-| `BASE_URL` | `https://vidzora.skytanzania.co.tz` (no trailing slash) |
+| `BASE_URL` | `https://vidzoraai.salesmaster.co.tz` (no trailing slash) |
 | `DB_*` | your database name, user and password |
 | `FAL_KEY` | fal.ai → Dashboard → Keys (add billing credit on fal.ai first) |
 | `WEBHOOK_SECRET`, `ACCOUNT_SALT` | two long random strings (never change `ACCOUNT_SALT` later) |
