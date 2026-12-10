@@ -1,9 +1,6 @@
 name: Emulator check (launch APK, capture crash log)
 
 on:
-  workflow_run:
-    workflows: ["Build Android (APK + AAB)"]
-    types: [completed]
   workflow_dispatch:
     inputs:
       tag:
@@ -15,7 +12,6 @@ permissions:
 
 jobs:
   check:
-    if: github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5

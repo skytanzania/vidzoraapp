@@ -8,6 +8,10 @@ on:
 permissions:
   contents: write
 
+concurrency:
+  group: android-build
+  cancel-in-progress: true
+
 jobs:
   build:
     runs-on: ubuntu-latest
@@ -66,6 +70,63 @@ jobs:
           name: vidzora-android-build${{ github.run_number }}
           path: dist/*
 
+  emulator:
+    name: Launch test on Android emulator
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: vidzora-android-build${{ github.run_number }}
+          path: dist
+
+      - name: Enable KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+          cp dist/*.apk app.apk
+
+      - name: Run on emulator
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 34
+          target: google_apis
+          arch: x86_64
+          disable-animations: true
+          emulator-options: -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none
+          script: bash tools/emulator_check.sh
+
+      - name: Fail if the app crashed
+        run: |
+          if grep -q "FATAL EXCEPTION" full_logcat.txt; then echo "::error::App crashed on launch. See the log of the previous step."; exit 1; fi
+          echo "App launched and stayed open."
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: emulator-screen${{ github.run_number }}
+          path: |
+            screen.png
+            full_logcat.txt
+
+  release:
+    name: Publish APK + AAB
+    needs: [build, emulator]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: vidzora-android-build${{ github.run_number }}
+          path: dist
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: emulator-screen${{ github.run_number }}
+          path: dist
+
       - name: Publish to GitHub Releases
         uses: softprops/action-gh-release@v2
         with:
@@ -75,4 +136,8 @@ jobs:
             Automatic build from commit ${{ github.sha }}.
             - **.apk** — install directly on a phone for testing.
             - **.aab** — upload to Google Play Console (needs the signing secrets set, see README).
-          files: dist/*
+            - **screen.png** — the app's first screen on an Android 14 emulator (launch test passed).
+          files: |
+            dist/*.apk
+            dist/*.aab
+            dist/screen.png
