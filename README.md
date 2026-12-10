@@ -5,7 +5,9 @@ By SKY TANZANIA TECHNOLOGY.
 
 ```
 vidzora/
-├── backend/api.php        ← upload to your server (single file: API + admin + web pages)
+├── backend/api.php        ← upload to your server (API, web pages, top-up)
+├── backend/admin.php      ← upload next to api.php (full admin panel)
+├── backend/vidzora_database.sql ← import in phpMyAdmin
 ├── app/                   ← Flutter app (Android)
 │   ├── lib/               ← all app code
 │   ├── setup_android.sh   ← run once to generate the Android project
@@ -39,20 +41,31 @@ Needs PHP 8.1+ with `pdo_mysql`, `curl`, `gd`, `openssl`, and HTTPS.
 | `DB_*` | your database name, user and password |
 | `FAL_KEY` | fal.ai → Dashboard → Keys (add billing credit on fal.ai first) |
 | `WEBHOOK_SECRET`, `ACCOUNT_SALT` | two long random strings (never change `ACCOUNT_SALT` later) |
-| `ADMIN_PASSWORD` | strong password for the admin panel |
+| `ADMIN_PASSWORD` | setup key used once to create the first admin.php owner account |
 | `GOOGLE_SA_FILE` | path to the Play service-account JSON, **outside** public_html |
 | `OPENROUTER_KEY` | optional — turns on "Enhance with AI" and auto-translation of non-English prompts |
 | `SONICPESA_*` | optional — mobile money on the top-up website |
 
 4. Open `https://YOUR-DOMAIN/api.php?action=config` once. The tables are created automatically.
-5. Admin panel: `https://YOUR-DOMAIN/api.php?page=admin`
+5. Upload `backend/admin.php` into the same folder, open `https://YOUR-DOMAIN/admin.php` and create the **owner** account. The setup key is `ADMIN_PASSWORD` from api.php (only needed this once).
 6. Cron job in cPanel (every 5 minutes) — finishes stuck jobs and pending mobile money orders:
    ```
    */5 * * * * curl -s "https://YOUR-DOMAIN/api.php?action=cron&k=YOUR_WEBHOOK_SECRET" >/dev/null
    ```
 
-### Admin panel
-Dashboard · Users (add/remove credits, ban) · Videos · **Reports** · **AI Models** · Products · Payments · Settings.
+### Admin panel (`admin.php`)
+Staff accounts with roles — **owner** (everything), **admin** (everything except staff), **support** (users, videos, reports), **finance** (users, credits, payments, ledger). Every action is written to the Activity log.
+
+- **Dashboard** — users, active today, PRO, videos, success rate, credits spent/held, Play sales, mobile money (TZS), ads, open reports, 14-day chart, setup warnings
+- **Users** — search (email, name, ID, device, IP), filters, CSV export; per user: add/remove credits with a note, set PRO until a date, edit profile, set password, ban/unban, log out all devices, delete account, full video/credit/payment history
+- **Videos** — filter by status/model/user, search prompts, play the video, check with the engine, stop + refund, refund, hide, delete, CSV
+- **Reports** — watch the reported video, hide it, hide + ban the creator, or close
+- **AI Models** — add/edit/duplicate/switch on-off/delete, with a live preview of the request sent to fal.ai and price per length
+- **Products** — Play credit packs, PRO subscription, TZS web packs
+- **Payments** — Google Play orders, subscriptions, mobile money (re-check with SonicPesa, mark paid by hand), rewarded ads, CSV
+- **Credits ledger** — every credit movement, 30-day totals, give credits to a list of emails or to all users
+- **Settings** — sign-up credits, ads, limits, blocked words, minimum app version, maintenance message
+- **System** — health checks, URLs to configure, storage, maintenance tools (check stuck videos, clear rate limits, delete unused photos, delete old failed videos, reset Google token)
 
 **AI models are managed from the admin panel**, not in the app. When fal.ai releases a new model you add it with no app update:
 - `endpoint` = the id on the model's fal.ai API page (e.g. `fal-ai/kling-video/v2.5-turbo/pro/text-to-video`)

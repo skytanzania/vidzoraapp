@@ -10,7 +10,7 @@
  *    • Google Play Billing verification (credit packs + Pro subscription)
  *    • AdMob rewarded-ad server-side verification  api.php/admob-ssv
  *    • Mobile money web top-up (SonicPesa)      api.php?page=topup
- *    • Admin panel                              api.php?page=admin
+ *    • Admin panel                              admin.php (separate file, uses this one)
  *    • Privacy / Terms / Account-deletion pages (required by Google Play)
  *
  *  Tables are created automatically on first request.
@@ -31,6 +31,8 @@ define('FAL_QUEUE', 'https://queue.fal.run');
 define('WEBHOOK_SECRET', 'CHANGE_ME_LONG_RANDOM_STRING');         // protects fal webhook + cron URL
 define('ACCOUNT_SALT', 'CHANGE_ME_ANOTHER_RANDOM_STRING');        // used for Play obfuscated account ids
 
+// Setup key for admin.php: needed once to create the first (owner) admin account.
+// Staff accounts and their passwords are then managed inside admin.php.
 define('ADMIN_USER', 'admin');
 define('ADMIN_PASSWORD', 'CHANGE_ME_STRONG_PASSWORD');
 
@@ -720,359 +722,364 @@ function mm_check_order(array $o): array {
 }
 
 // =============================== ROUTER ======================================
-try {
-    $path = trim($_SERVER['PATH_INFO'] ?? '', '/');
-    if ($path === 'admob-ssv') admob_ssv();
+// admin.php includes this file for its settings and functions: it defines
+// VIDZORA_NO_ROUTER so no request is handled here.
+if (!defined('VIDZORA_NO_ROUTER')) {
+    try {
+        $path = trim($_SERVER['PATH_INFO'] ?? '', '/');
+        if ($path === 'admob-ssv') admob_ssv();
 
-    $page = $_GET['page'] ?? '';
-    $action = $_GET['action'] ?? (input()['action'] ?? '');
-    if ($page !== '') { render_page((string)$page); exit; }
-    if ($action === '') { render_page('home'); exit; }
+        $page = $_GET['page'] ?? '';
+        $action = $_GET['action'] ?? (input()['action'] ?? '');
+        if ($page !== '') { render_page((string)$page); exit; }
+        if ($action === '') { render_page('home'); exit; }
 
-    // CORS (harmless for app; useful for web testing)
-    header('Access-Control-Allow-Origin: *');
-    header('Access-Control-Allow-Headers: Authorization, Content-Type');
-    if (($_SERVER['REQUEST_METHOD'] ?? '') === 'OPTIONS') exit;
+        // CORS (harmless for app; useful for web testing)
+        header('Access-Control-Allow-Origin: *');
+        header('Access-Control-Allow-Headers: Authorization, Content-Type');
+        if (($_SERVER['REQUEST_METHOD'] ?? '') === 'OPTIONS') exit;
 
-    $m = setting('maintenance');
-    if ($m !== '' && !in_array($action, ['config', 'fal_webhook', 'mm_webhook', 'cron'], true)) fail($m, 503, 'maintenance');
+        $m = setting('maintenance');
+        if ($m !== '' && !in_array($action, ['config', 'fal_webhook', 'mm_webhook', 'cron'], true)) fail($m, 503, 'maintenance');
 
-    switch ($action) {
+        switch ($action) {
 
-    case 'config': {
-        $models = array_map('model_public', q("SELECT * FROM models WHERE active=1 ORDER BY sort, id")->fetchAll());
-        $products = q("SELECT product_id, kind, credits, title, badge FROM products WHERE active=1 AND kind IN ('consumable','subscription') ORDER BY sort, id")->fetchAll();
-        foreach ($products as &$p) $p['credits'] = (int)$p['credits'];
-        $styles = array_keys(style_presets());
-        json_out(['ok' => true,
-            'models' => $models, 'products' => $products, 'styles' => $styles,
-            'ad_reward_credits' => (int)setting('ad_reward_credits', '5'), 'ad_daily_limit' => (int)setting('ad_daily_limit', '5'),
-            'admob_rewarded_android' => setting('admob_rewarded_android'),
-            'min_app_version' => setting('min_app_version', '1.0.0'),
-            'prompt_assist' => OPENROUTER_KEY !== '',
-            'privacy_url' => BASE_URL . '/api.php?page=privacy', 'terms_url' => BASE_URL . '/api.php?page=terms',
-            'delete_url' => BASE_URL . '/api.php?page=delete-account',
-            'support_email' => SUPPORT_EMAIL, 'support_whatsapp' => setting('support_whatsapp'),
-        ]);
-    }
-
-    case 'register': {
-        rate_limit('reg:' . client_ip(), 8, 3600);
-        $email = strtolower(in_str('email', 190));
-        $pass = (string)(input()['password'] ?? '');
-        $name = in_str('name', 120);
-        $lang = preg_replace('/[^a-z_]/i', '', in_str('lang', 8)) ?: 'en';
-        $device = in_str('device_id', 128);
-        if (!filter_var($email, FILTER_VALIDATE_EMAIL)) fail('Enter a valid email address.', 400, 'bad_email');
-        if (strlen($pass) < 6) fail('Password must be at least 6 characters.', 400, 'weak_password');
-        if (row("SELECT id FROM users WHERE email=?", [$email])) fail('This email is already registered. Please log in.', 409, 'email_taken');
-        $bonus = (int)setting('signup_credits', '25');
-        if ($device !== '' && (int)val("SELECT COUNT(*) FROM users WHERE device_id=?", [$device]) >= (int)setting('max_signups_per_device', '2')) $bonus = 0;
-        q("INSERT INTO users (email, name, pass_hash, lang, credits, signup_ip, device_id, created_at, last_seen) VALUES (?,?,?,?,0,?,?,?,?)",
-            [$email, $name ?: explode('@', $email)[0], password_hash($pass, PASSWORD_DEFAULT), $lang, client_ip(), $device, now(), now()]);
-        $uid = (int)db()->lastInsertId();
-        if ($bonus > 0) credit_change($uid, $bonus, 'signup_bonus');
-        $u = row("SELECT * FROM users WHERE id=?", [$uid]);
-        json_out(['ok' => true, 'token' => issue_token($uid, in_str('device', 190)), 'user' => user_public($u)]);
-    }
-
-    case 'login': {
-        rate_limit('login:' . client_ip(), 15, 900);
-        $email = strtolower(in_str('email', 190));
-        $u = row("SELECT * FROM users WHERE email=?", [$email]);
-        if (!$u || !password_verify((string)(input()['password'] ?? ''), $u['pass_hash'])) fail('Wrong email or password.', 401, 'bad_login');
-        if ((int)$u['is_banned']) fail('This account has been suspended. Contact support.', 403, 'banned');
-        json_out(['ok' => true, 'token' => issue_token((int)$u['id'], in_str('device', 190)), 'user' => user_public($u)]);
-    }
-
-    case 'forgot_password': {
-        rate_limit('forgot:' . client_ip(), 5, 3600);
-        $email = strtolower(in_str('email', 190));
-        $u = row("SELECT * FROM users WHERE email=?", [$email]);
-        if ($u) {
-            $code = (string)random_int(100000, 999999);
-            q("UPDATE users SET reset_hash=?, reset_expires=? WHERE id=?", [hash('sha256', $code . $u['id']), gmdate('Y-m-d H:i:s', time() + 1800), $u['id']]);
-            $body = "Your " . APP_NAME . " password reset code is: $code\n\nIt expires in 30 minutes. If you did not ask for this, ignore this email.\n\n— " . APP_NAME;
-            @mail($email, APP_NAME . ' password reset code', $body, "From: " . APP_NAME . " <" . MAIL_FROM . ">\r\nContent-Type: text/plain; charset=UTF-8");
-        }
-        json_out(['ok' => true]); // same answer whether or not the email exists
-    }
-
-    case 'reset_password': {
-        rate_limit('reset:' . client_ip(), 10, 3600);
-        $u = row("SELECT * FROM users WHERE email=?", [strtolower(in_str('email', 190))]);
-        $code = in_str('code', 10); $pass = (string)(input()['password'] ?? '');
-        if (!$u || !$u['reset_hash'] || strtotime((string)$u['reset_expires']) < time() || !hash_equals($u['reset_hash'], hash('sha256', $code . $u['id']))) fail('The code is wrong or expired.', 400, 'bad_code');
-        if (strlen($pass) < 6) fail('Password must be at least 6 characters.', 400, 'weak_password');
-        q("UPDATE users SET pass_hash=?, reset_hash=NULL, reset_expires=NULL WHERE id=?", [password_hash($pass, PASSWORD_DEFAULT), $u['id']]);
-        q("DELETE FROM sessions WHERE user_id=?", [$u['id']]);
-        json_out(['ok' => true, 'token' => issue_token((int)$u['id']), 'user' => user_public($u)]);
-    }
-
-    case 'me': {
-        $u = require_user();
-        json_out(['ok' => true, 'user' => user_public($u)]);
-    }
-
-    case 'update_profile': {
-        $u = require_user();
-        $name = in_str('name', 120); $lang = preg_replace('/[^a-z_]/i', '', in_str('lang', 8));
-        if ($name !== '') q("UPDATE users SET name=? WHERE id=?", [$name, $u['id']]);
-        if ($lang !== '') q("UPDATE users SET lang=? WHERE id=?", [$lang, $u['id']]);
-        json_out(['ok' => true, 'user' => user_public($u)]);
-    }
-
-    case 'change_password': {
-        $u = require_user();
-        if (!password_verify((string)(input()['old_password'] ?? ''), $u['pass_hash'])) fail('Current password is wrong.', 400, 'bad_password');
-        $new = (string)(input()['new_password'] ?? '');
-        if (strlen($new) < 6) fail('Password must be at least 6 characters.', 400, 'weak_password');
-        q("UPDATE users SET pass_hash=? WHERE id=?", [password_hash($new, PASSWORD_DEFAULT), $u['id']]);
-        q("DELETE FROM sessions WHERE user_id=? AND token_hash<>?", [$u['id'], hash('sha256', bearer())]);
-        json_out(['ok' => true]);
-    }
-
-    case 'logout': {
-        $t = bearer();
-        if ($t) q("DELETE FROM sessions WHERE token_hash=?", [hash('sha256', $t)]);
-        json_out(['ok' => true]);
-    }
-
-    case 'delete_account': {
-        $u = require_user();
-        if (!password_verify((string)(input()['password'] ?? ''), $u['pass_hash'])) fail('Password is wrong.', 400, 'bad_password');
-        delete_user((int)$u['id']);
-        json_out(['ok' => true]);
-    }
-
-    case 'upload_image': {
-        $u = require_user();
-        rate_limit('upl:' . $u['id'], 60, 3600);
-        $f = $_FILES['image'] ?? null;
-        if (!$f || $f['error'] !== UPLOAD_ERR_OK) fail('Image upload failed.', 400, 'upload_failed');
-        if ($f['size'] > MAX_UPLOAD_BYTES) fail('Image is too large (max 10 MB).', 400, 'too_large');
-        $info = @getimagesize($f['tmp_name']);
-        if (!$info || !in_array($info[2], [IMAGETYPE_JPEG, IMAGETYPE_PNG, IMAGETYPE_WEBP], true)) fail('Use a JPG, PNG or WEBP image.', 400, 'bad_type');
-        if ($info[0] < 300 || $info[1] < 300) fail('Image is too small (min 300×300).', 400, 'too_small');
-        $dir = UPLOAD_DIR . '/' . gmdate('Ym');
-        if (!is_dir($dir)) @mkdir($dir, 0755, true);
-        if (!is_file(UPLOAD_DIR . '/.htaccess')) @file_put_contents(UPLOAD_DIR . '/.htaccess', "Options -Indexes\n<FilesMatch \"\\.(php|phtml|phar|php[0-9])$\">\nRequire all denied\n</FilesMatch>\n");
-        $name = gmdate('Ym') . '/' . rand_token(12) . '.jpg';
-        $saved = false;
-        if (function_exists('imagecreatefromstring')) {        // re-encode: strips metadata and anything hidden in the file
-            $img = @imagecreatefromstring((string)file_get_contents($f['tmp_name']));
-            if ($img) {
-                $w = imagesx($img); $hgt = imagesy($img); $max = 2048;
-                if ($w > $max || $hgt > $max) {
-                    $r = min($max / $w, $max / $hgt);
-                    $dst = imagecreatetruecolor((int)($w * $r), (int)($hgt * $r));
-                    imagecopyresampled($dst, $img, 0, 0, 0, 0, (int)($w * $r), (int)($hgt * $r), $w, $hgt);
-                    imagedestroy($img); $img = $dst;
-                }
-                $saved = imagejpeg($img, UPLOAD_DIR . '/' . $name, 90);
-                imagedestroy($img);
-            }
-        }
-        if (!$saved) {
-            $ext = [IMAGETYPE_JPEG => 'jpg', IMAGETYPE_PNG => 'png', IMAGETYPE_WEBP => 'webp'][$info[2]];
-            $name = preg_replace('/\.jpg$/', '.' . $ext, $name);
-            if (!move_uploaded_file($f['tmp_name'], UPLOAD_DIR . '/' . $name)) fail('Could not save image.', 500, 'save_failed');
-        }
-        json_out(['ok' => true, 'file' => $name, 'url' => BASE_URL . '/uploads/' . $name]);
-    }
-
-    case 'enhance_prompt': {
-        $u = require_user();
-        rate_limit('enh:' . $u['id'], 30, 3600);
-        $p = in_str('prompt', 1500);
-        if ($p === '') fail('Write an idea first.', 400, 'empty_prompt');
-        if ($w = prompt_blocked($p)) fail('This prompt is not allowed by our content rules.', 400, 'blocked');
-        $out = enhance_prompt($p, true);
-        if (!$out) fail('Prompt assistant is not available right now.', 503, 'assist_unavailable');
-        if (prompt_blocked($out)) fail('This prompt is not allowed by our content rules.', 400, 'blocked');
-        json_out(['ok' => true, 'prompt' => $out]);
-    }
-
-    case 'generate': {
-        $u = require_user();
-        rate_limit('gen:' . $u['id'], 40, 3600);
-        $model = row("SELECT * FROM models WHERE code=? AND active=1", [in_str('model', 48)]);
-        if (!$model) fail('This AI model is not available.', 400, 'bad_model');
-        if ((int)$model['pro_only'] && !is_pro($u)) fail('This model is for PRO members.', 403, 'pro_required');
-
-        $prompt = in_str('prompt', 1500);
-        $negative = in_str('negative', 400);
-        $styleKey = in_str('style', 32) ?: 'none';
-        $styles = style_presets();
-        if (!isset($styles[$styleKey])) $styleKey = 'none';
-        if (mb_strlen($prompt) < 3) fail('Describe your video (at least a few words).', 400, 'empty_prompt');
-        if (prompt_blocked($prompt . ' ' . $negative)) fail('This prompt is not allowed by our content rules.', 400, 'blocked');
-
-        $durations = json_decode($model['durations'], true) ?: ['5'];
-        $duration = in_str('duration', 4) ?: (string)$durations[0];
-        if (!in_array($duration, array_map('strval', $durations), true)) $duration = (string)$durations[0];
-        $aspects = json_decode($model['aspects'], true) ?: [];
-        $aspect = in_str('aspect', 8);
-        if ($aspects && !in_array($aspect, $aspects, true)) $aspect = $aspects[0];
-        if (!$aspects) $aspect = '';
-
-        $imageFile = '';
-        if ($model['mode'] === 'i2v') {
-            $imageFile = in_str('image', 190);
-            if (!preg_match('~^\d{6}/[a-f0-9]{24}\.(jpg|png|webp)$~', $imageFile) || !is_file(UPLOAD_DIR . '/' . $imageFile)) fail('Choose a photo first.', 400, 'no_image');
-        }
-
-        $running = (int)val("SELECT COUNT(*) FROM jobs WHERE user_id=? AND status IN ('queued','processing')", [$u['id']]);
-        $maxRun = (int)setting('max_jobs_running', '3') + (is_pro($u) ? 2 : 0);
-        if ($running >= $maxRun) fail("You already have $running videos generating. Wait for one to finish.", 429, 'too_many_running');
-
-        $cost = (int)$model['credits_per_sec'] * max(1, (int)$duration);
-
-        // Build final English prompt (translate if needed) + style
-        $final = $prompt;
-        if (setting('auto_translate') === '1' && !looks_english($prompt)) { $tr = enhance_prompt($prompt, false); if ($tr) $final = $tr; }
-        if (prompt_blocked($final)) fail('This prompt is not allowed by our content rules.', 400, 'blocked');
-        if ($styles[$styleKey] !== '') $final .= '. ' . $styles[$styleKey];
-
-        $uid = 'v' . rand_token(10);
-        $pdo = db(); $pdo->beginTransaction();
-        try {
-            if (credit_change((int)$u['id'], -$cost, 'generate', $uid, true) === null) {
-                $pdo->rollBack();
-                fail("Not enough credits. This video needs $cost credits.", 402, 'no_credits');
-            }
-            q("INSERT INTO jobs (uid, user_id, model_code, mode, prompt, final_prompt, negative, style, image_file, aspect, duration, cost, status, created_at, updated_at)
-               VALUES (?,?,?,?,?,?,?,?,?,?,?,?, 'queued', ?, ?)",
-                [$uid, $u['id'], $model['code'], $model['mode'], $prompt, $final, $negative, $styleKey, $imageFile, $aspect, $duration, $cost, now(), now()]);
-            $pdo->commit();
-        } catch (Throwable $e) { if ($pdo->inTransaction()) $pdo->rollBack(); throw $e; }
-        $job = row("SELECT * FROM jobs WHERE uid=?", [$uid]);
-
-        try {
-            $input = build_input($model['input_template'], [
-                'prompt' => $final, 'negative' => $negative, 'duration' => $duration, 'aspect' => $aspect,
-                'image_url' => $imageFile ? BASE_URL . '/uploads/' . $imageFile : '',
+        case 'config': {
+            $models = array_map('model_public', q("SELECT * FROM models WHERE active=1 ORDER BY sort, id")->fetchAll());
+            $products = q("SELECT product_id, kind, credits, title, badge FROM products WHERE active=1 AND kind IN ('consumable','subscription') ORDER BY sort, id")->fetchAll();
+            foreach ($products as &$p) $p['credits'] = (int)$p['credits'];
+            $styles = array_keys(style_presets());
+            json_out(['ok' => true,
+                'models' => $models, 'products' => $products, 'styles' => $styles,
+                'ad_reward_credits' => (int)setting('ad_reward_credits', '5'), 'ad_daily_limit' => (int)setting('ad_daily_limit', '5'),
+                'admob_rewarded_android' => setting('admob_rewarded_android'),
+                'min_app_version' => setting('min_app_version', '1.0.0'),
+                'prompt_assist' => OPENROUTER_KEY !== '',
+                'privacy_url' => BASE_URL . '/api.php?page=privacy', 'terms_url' => BASE_URL . '/api.php?page=terms',
+                'delete_url' => BASE_URL . '/api.php?page=delete-account',
+                'support_email' => SUPPORT_EMAIL, 'support_whatsapp' => setting('support_whatsapp'),
             ]);
-            $sub = fal_submit($model, $input, $uid);
-            q("UPDATE jobs SET fal_request_id=?, status_url=?, response_url=?, updated_at=? WHERE id=?",
-                [(string)$sub['request_id'], (string)($sub['status_url'] ?? ''), (string)($sub['response_url'] ?? ''), now(), $job['id']]);
-            $job = row("SELECT * FROM jobs WHERE id=?", [$job['id']]);
-        } catch (Throwable $e) {
-            error_log('VIDZORA submit: ' . $e->getMessage());
-            $job = job_fail($job, 'Could not start generation. Your credits were refunded.');
         }
-        json_out(['ok' => true, 'job' => job_public($job), 'credits' => (int)val("SELECT credits FROM users WHERE id=?", [$u['id']])]);
-    }
 
-    case 'job': {
-        $u = require_user();
-        $job = row("SELECT * FROM jobs WHERE uid=? AND user_id=?", [in_str('id', 24), $u['id']]);
-        if (!$job) fail('Video not found.', 404, 'not_found');
-        $job = job_refresh($job);
-        json_out(['ok' => true, 'job' => job_public($job), 'credits' => (int)val("SELECT credits FROM users WHERE id=?", [$u['id']])]);
-    }
-
-    case 'jobs': {
-        $u = require_user();
-        $before = (int)(input()['before'] ?? 0);
-        $rows = $before > 0
-            ? q("SELECT * FROM jobs WHERE user_id=? AND hidden=0 AND id < ? ORDER BY id DESC LIMIT 30", [$u['id'], $before])->fetchAll()
-            : q("SELECT * FROM jobs WHERE user_id=? AND hidden=0 ORDER BY id DESC LIMIT 30", [$u['id']])->fetchAll();
-        $n = 0;
-        foreach ($rows as &$r) { if (in_array($r['status'], ['queued', 'processing'], true) && $n++ < 3) $r = job_refresh($r); }
-        $out = array_map('job_public', $rows);
-        $last = $rows ? (int)end($rows)['id'] : 0;
-        json_out(['ok' => true, 'jobs' => $out, 'next' => count($rows) === 30 ? $last : 0,
-            'credits' => (int)val("SELECT credits FROM users WHERE id=?", [$u['id']])]);
-    }
-
-    case 'delete_job': {
-        $u = require_user();
-        $job = row("SELECT * FROM jobs WHERE uid=? AND user_id=?", [in_str('id', 24), $u['id']]);
-        if (!$job) fail('Video not found.', 404, 'not_found');
-        if ($job['local_file']) @unlink(VIDEO_DIR . '/' . $job['local_file']);
-        q("UPDATE jobs SET hidden=1 WHERE id=?", [$job['id']]);
-        json_out(['ok' => true]);
-    }
-
-    case 'report': {
-        $u = require_user();
-        $job = row("SELECT * FROM jobs WHERE uid=?", [in_str('id', 24)]);
-        if (!$job) fail('Video not found.', 404, 'not_found');
-        q("INSERT INTO reports (job_id, user_id, reason, created_at) VALUES (?,?,?,?)", [$job['id'], $u['id'], in_str('reason', 500) ?: 'unspecified', now()]);
-        json_out(['ok' => true]);
-    }
-
-    case 'ledger': {
-        $u = require_user();
-        $rows = q("SELECT delta, balance_after, reason, ref, created_at FROM ledger WHERE user_id=? ORDER BY id DESC LIMIT 100", [$u['id']])->fetchAll();
-        foreach ($rows as &$r) { $r['delta'] = (int)$r['delta']; $r['balance_after'] = (int)$r['balance_after']; }
-        json_out(['ok' => true, 'items' => $rows]);
-    }
-
-    case 'play_verify': {
-        $u = require_user();
-        rate_limit('play:' . $u['id'], 40, 3600);
-        $prod = row("SELECT * FROM products WHERE product_id=? AND kind IN ('consumable','subscription')", [in_str('product_id', 100)]);
-        $token = in_str('purchase_token', 4000);
-        if (!$prod || $token === '') fail('Unknown product.', 400, 'bad_product');
-        try {
-            $res = $prod['kind'] === 'subscription' ? verify_play_subscription($u, $prod, $token) : verify_play_consumable($u, $prod, $token);
-        } catch (RuntimeException $e) {
-            error_log('VIDZORA play: ' . $e->getMessage());
-            fail('Purchase check is temporarily unavailable. Your purchase is safe — it will be added automatically when you reopen the app.', 503, 'play_unavailable');
+        case 'register': {
+            rate_limit('reg:' . client_ip(), 8, 3600);
+            $email = strtolower(in_str('email', 190));
+            $pass = (string)(input()['password'] ?? '');
+            $name = in_str('name', 120);
+            $lang = preg_replace('/[^a-z_]/i', '', in_str('lang', 8)) ?: 'en';
+            $device = in_str('device_id', 128);
+            if (!filter_var($email, FILTER_VALIDATE_EMAIL)) fail('Enter a valid email address.', 400, 'bad_email');
+            if (strlen($pass) < 6) fail('Password must be at least 6 characters.', 400, 'weak_password');
+            if (row("SELECT id FROM users WHERE email=?", [$email])) fail('This email is already registered. Please log in.', 409, 'email_taken');
+            $bonus = (int)setting('signup_credits', '25');
+            if ($device !== '' && (int)val("SELECT COUNT(*) FROM users WHERE device_id=?", [$device]) >= (int)setting('max_signups_per_device', '2')) $bonus = 0;
+            q("INSERT INTO users (email, name, pass_hash, lang, credits, signup_ip, device_id, created_at, last_seen) VALUES (?,?,?,?,0,?,?,?,?)",
+                [$email, $name ?: explode('@', $email)[0], password_hash($pass, PASSWORD_DEFAULT), $lang, client_ip(), $device, now(), now()]);
+            $uid = (int)db()->lastInsertId();
+            if ($bonus > 0) credit_change($uid, $bonus, 'signup_bonus');
+            $u = row("SELECT * FROM users WHERE id=?", [$uid]);
+            json_out(['ok' => true, 'token' => issue_token($uid, in_str('device', 190)), 'user' => user_public($u)]);
         }
-        json_out(['ok' => true, 'result' => $res, 'user' => user_public($u)]);
-    }
 
-    case 'fal_webhook': {
-        if (!hash_equals(WEBHOOK_SECRET, (string)($_GET['k'] ?? ''))) fail('forbidden', 403);
-        $job = row("SELECT * FROM jobs WHERE uid=?", [(string)($_GET['job'] ?? '')]);
-        $payload = json_decode(file_get_contents('php://input') ?: '', true);
-        if ($job && (!is_array($payload) || ($payload['request_id'] ?? '') === $job['fal_request_id'])) {
-            job_refresh($job, true);   // never trust the payload: re-read the result from fal
+        case 'login': {
+            rate_limit('login:' . client_ip(), 15, 900);
+            $email = strtolower(in_str('email', 190));
+            $u = row("SELECT * FROM users WHERE email=?", [$email]);
+            if (!$u || !password_verify((string)(input()['password'] ?? ''), $u['pass_hash'])) fail('Wrong email or password.', 401, 'bad_login');
+            if ((int)$u['is_banned']) fail('This account has been suspended. Contact support.', 403, 'banned');
+            json_out(['ok' => true, 'token' => issue_token((int)$u['id'], in_str('device', 190)), 'user' => user_public($u)]);
         }
-        json_out(['ok' => true]);
-    }
 
-    case 'cron': {   // optional: call every 5 min → https://.../api.php?action=cron&k=WEBHOOK_SECRET
-        if (!hash_equals(WEBHOOK_SECRET, (string)($_GET['k'] ?? ''))) fail('forbidden', 403);
-        $n = 0;
-        foreach (q("SELECT * FROM jobs WHERE status IN ('queued','processing') ORDER BY id LIMIT 50")->fetchAll() as $j) { job_refresh($j, true); $n++; }
-        foreach (q("SELECT * FROM mm_orders WHERE status='pending' AND created_at > ? LIMIT 30", [gmdate('Y-m-d H:i:s', time() - 86400)])->fetchAll() as $o) mm_check_order($o);
-        q("UPDATE mm_orders SET status='failed' WHERE status='pending' AND created_at < ?", [gmdate('Y-m-d H:i:s', time() - 86400)]);
-        json_out(['ok' => true, 'refreshed' => $n]);
-    }
+        case 'forgot_password': {
+            rate_limit('forgot:' . client_ip(), 5, 3600);
+            $email = strtolower(in_str('email', 190));
+            $u = row("SELECT * FROM users WHERE email=?", [$email]);
+            if ($u) {
+                $code = (string)random_int(100000, 999999);
+                q("UPDATE users SET reset_hash=?, reset_expires=? WHERE id=?", [hash('sha256', $code . $u['id']), gmdate('Y-m-d H:i:s', time() + 1800), $u['id']]);
+                $body = "Your " . APP_NAME . " password reset code is: $code\n\nIt expires in 30 minutes. If you did not ask for this, ignore this email.\n\n— " . APP_NAME;
+                @mail($email, APP_NAME . ' password reset code', $body, "From: " . APP_NAME . " <" . MAIL_FROM . ">\r\nContent-Type: text/plain; charset=UTF-8");
+            }
+            json_out(['ok' => true]); // same answer whether or not the email exists
+        }
 
-    case 'mm_webhook': {
-        $raw = file_get_contents('php://input') ?: '';
-        $j = json_decode($raw, true);
-        if (!is_array($j)) $j = $_POST;
-        $oid = (string)(deep_find($j, ['order_id', 'orderId']) ?? '');
-        if ($oid !== '') { $o = row("SELECT * FROM mm_orders WHERE gateway_order_id=?", [$oid]); if ($o) mm_check_order($o); } // verified against SonicPesa, never trusted
-        json_out(['ok' => true]);
-    }
+        case 'reset_password': {
+            rate_limit('reset:' . client_ip(), 10, 3600);
+            $u = row("SELECT * FROM users WHERE email=?", [strtolower(in_str('email', 190))]);
+            $code = in_str('code', 10); $pass = (string)(input()['password'] ?? '');
+            if (!$u || !$u['reset_hash'] || strtotime((string)$u['reset_expires']) < time() || !hash_equals($u['reset_hash'], hash('sha256', $code . $u['id']))) fail('The code is wrong or expired.', 400, 'bad_code');
+            if (strlen($pass) < 6) fail('Password must be at least 6 characters.', 400, 'weak_password');
+            q("UPDATE users SET pass_hash=?, reset_hash=NULL, reset_expires=NULL WHERE id=?", [password_hash($pass, PASSWORD_DEFAULT), $u['id']]);
+            q("DELETE FROM sessions WHERE user_id=?", [$u['id']]);
+            json_out(['ok' => true, 'token' => issue_token((int)$u['id']), 'user' => user_public($u)]);
+        }
 
-    case 'mm_check': {   // used by the web top-up page (session login)
-        web_session();
-        $wu = $_SESSION['web_uid'] ?? 0;
-        $o = row("SELECT * FROM mm_orders WHERE ref=? AND user_id=?", [in_str('ref', 40), $wu]);
-        if (!$o) fail('Order not found', 404);
-        $o = mm_check_order($o);
-        json_out(['ok' => true, 'status' => $o['status'], 'credits' => (int)val("SELECT credits FROM users WHERE id=?", [$wu])]);
-    }
+        case 'me': {
+            $u = require_user();
+            json_out(['ok' => true, 'user' => user_public($u)]);
+        }
 
-    default:
-        fail('Unknown action', 404, 'unknown_action');
+        case 'update_profile': {
+            $u = require_user();
+            $name = in_str('name', 120); $lang = preg_replace('/[^a-z_]/i', '', in_str('lang', 8));
+            if ($name !== '') q("UPDATE users SET name=? WHERE id=?", [$name, $u['id']]);
+            if ($lang !== '') q("UPDATE users SET lang=? WHERE id=?", [$lang, $u['id']]);
+            json_out(['ok' => true, 'user' => user_public($u)]);
+        }
+
+        case 'change_password': {
+            $u = require_user();
+            if (!password_verify((string)(input()['old_password'] ?? ''), $u['pass_hash'])) fail('Current password is wrong.', 400, 'bad_password');
+            $new = (string)(input()['new_password'] ?? '');
+            if (strlen($new) < 6) fail('Password must be at least 6 characters.', 400, 'weak_password');
+            q("UPDATE users SET pass_hash=? WHERE id=?", [password_hash($new, PASSWORD_DEFAULT), $u['id']]);
+            q("DELETE FROM sessions WHERE user_id=? AND token_hash<>?", [$u['id'], hash('sha256', bearer())]);
+            json_out(['ok' => true]);
+        }
+
+        case 'logout': {
+            $t = bearer();
+            if ($t) q("DELETE FROM sessions WHERE token_hash=?", [hash('sha256', $t)]);
+            json_out(['ok' => true]);
+        }
+
+        case 'delete_account': {
+            $u = require_user();
+            if (!password_verify((string)(input()['password'] ?? ''), $u['pass_hash'])) fail('Password is wrong.', 400, 'bad_password');
+            delete_user((int)$u['id']);
+            json_out(['ok' => true]);
+        }
+
+        case 'upload_image': {
+            $u = require_user();
+            rate_limit('upl:' . $u['id'], 60, 3600);
+            $f = $_FILES['image'] ?? null;
+            if (!$f || $f['error'] !== UPLOAD_ERR_OK) fail('Image upload failed.', 400, 'upload_failed');
+            if ($f['size'] > MAX_UPLOAD_BYTES) fail('Image is too large (max 10 MB).', 400, 'too_large');
+            $info = @getimagesize($f['tmp_name']);
+            if (!$info || !in_array($info[2], [IMAGETYPE_JPEG, IMAGETYPE_PNG, IMAGETYPE_WEBP], true)) fail('Use a JPG, PNG or WEBP image.', 400, 'bad_type');
+            if ($info[0] < 300 || $info[1] < 300) fail('Image is too small (min 300×300).', 400, 'too_small');
+            $dir = UPLOAD_DIR . '/' . gmdate('Ym');
+            if (!is_dir($dir)) @mkdir($dir, 0755, true);
+            if (!is_file(UPLOAD_DIR . '/.htaccess')) @file_put_contents(UPLOAD_DIR . '/.htaccess', "Options -Indexes\n<FilesMatch \"\\.(php|phtml|phar|php[0-9])$\">\nRequire all denied\n</FilesMatch>\n");
+            $name = gmdate('Ym') . '/' . rand_token(12) . '.jpg';
+            $saved = false;
+            if (function_exists('imagecreatefromstring')) {        // re-encode: strips metadata and anything hidden in the file
+                $img = @imagecreatefromstring((string)file_get_contents($f['tmp_name']));
+                if ($img) {
+                    $w = imagesx($img); $hgt = imagesy($img); $max = 2048;
+                    if ($w > $max || $hgt > $max) {
+                        $r = min($max / $w, $max / $hgt);
+                        $dst = imagecreatetruecolor((int)($w * $r), (int)($hgt * $r));
+                        imagecopyresampled($dst, $img, 0, 0, 0, 0, (int)($w * $r), (int)($hgt * $r), $w, $hgt);
+                        imagedestroy($img); $img = $dst;
+                    }
+                    $saved = imagejpeg($img, UPLOAD_DIR . '/' . $name, 90);
+                    imagedestroy($img);
+                }
+            }
+            if (!$saved) {
+                $ext = [IMAGETYPE_JPEG => 'jpg', IMAGETYPE_PNG => 'png', IMAGETYPE_WEBP => 'webp'][$info[2]];
+                $name = preg_replace('/\.jpg$/', '.' . $ext, $name);
+                if (!move_uploaded_file($f['tmp_name'], UPLOAD_DIR . '/' . $name)) fail('Could not save image.', 500, 'save_failed');
+            }
+            json_out(['ok' => true, 'file' => $name, 'url' => BASE_URL . '/uploads/' . $name]);
+        }
+
+        case 'enhance_prompt': {
+            $u = require_user();
+            rate_limit('enh:' . $u['id'], 30, 3600);
+            $p = in_str('prompt', 1500);
+            if ($p === '') fail('Write an idea first.', 400, 'empty_prompt');
+            if ($w = prompt_blocked($p)) fail('This prompt is not allowed by our content rules.', 400, 'blocked');
+            $out = enhance_prompt($p, true);
+            if (!$out) fail('Prompt assistant is not available right now.', 503, 'assist_unavailable');
+            if (prompt_blocked($out)) fail('This prompt is not allowed by our content rules.', 400, 'blocked');
+            json_out(['ok' => true, 'prompt' => $out]);
+        }
+
+        case 'generate': {
+            $u = require_user();
+            rate_limit('gen:' . $u['id'], 40, 3600);
+            $model = row("SELECT * FROM models WHERE code=? AND active=1", [in_str('model', 48)]);
+            if (!$model) fail('This AI model is not available.', 400, 'bad_model');
+            if ((int)$model['pro_only'] && !is_pro($u)) fail('This model is for PRO members.', 403, 'pro_required');
+
+            $prompt = in_str('prompt', 1500);
+            $negative = in_str('negative', 400);
+            $styleKey = in_str('style', 32) ?: 'none';
+            $styles = style_presets();
+            if (!isset($styles[$styleKey])) $styleKey = 'none';
+            if (mb_strlen($prompt) < 3) fail('Describe your video (at least a few words).', 400, 'empty_prompt');
+            if (prompt_blocked($prompt . ' ' . $negative)) fail('This prompt is not allowed by our content rules.', 400, 'blocked');
+
+            $durations = json_decode($model['durations'], true) ?: ['5'];
+            $duration = in_str('duration', 4) ?: (string)$durations[0];
+            if (!in_array($duration, array_map('strval', $durations), true)) $duration = (string)$durations[0];
+            $aspects = json_decode($model['aspects'], true) ?: [];
+            $aspect = in_str('aspect', 8);
+            if ($aspects && !in_array($aspect, $aspects, true)) $aspect = $aspects[0];
+            if (!$aspects) $aspect = '';
+
+            $imageFile = '';
+            if ($model['mode'] === 'i2v') {
+                $imageFile = in_str('image', 190);
+                if (!preg_match('~^\d{6}/[a-f0-9]{24}\.(jpg|png|webp)$~', $imageFile) || !is_file(UPLOAD_DIR . '/' . $imageFile)) fail('Choose a photo first.', 400, 'no_image');
+            }
+
+            $running = (int)val("SELECT COUNT(*) FROM jobs WHERE user_id=? AND status IN ('queued','processing')", [$u['id']]);
+            $maxRun = (int)setting('max_jobs_running', '3') + (is_pro($u) ? 2 : 0);
+            if ($running >= $maxRun) fail("You already have $running videos generating. Wait for one to finish.", 429, 'too_many_running');
+
+            $cost = (int)$model['credits_per_sec'] * max(1, (int)$duration);
+
+            // Build final English prompt (translate if needed) + style
+            $final = $prompt;
+            if (setting('auto_translate') === '1' && !looks_english($prompt)) { $tr = enhance_prompt($prompt, false); if ($tr) $final = $tr; }
+            if (prompt_blocked($final)) fail('This prompt is not allowed by our content rules.', 400, 'blocked');
+            if ($styles[$styleKey] !== '') $final .= '. ' . $styles[$styleKey];
+
+            $uid = 'v' . rand_token(10);
+            $pdo = db(); $pdo->beginTransaction();
+            try {
+                if (credit_change((int)$u['id'], -$cost, 'generate', $uid, true) === null) {
+                    $pdo->rollBack();
+                    fail("Not enough credits. This video needs $cost credits.", 402, 'no_credits');
+                }
+                q("INSERT INTO jobs (uid, user_id, model_code, mode, prompt, final_prompt, negative, style, image_file, aspect, duration, cost, status, created_at, updated_at)
+                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?, 'queued', ?, ?)",
+                    [$uid, $u['id'], $model['code'], $model['mode'], $prompt, $final, $negative, $styleKey, $imageFile, $aspect, $duration, $cost, now(), now()]);
+                $pdo->commit();
+            } catch (Throwable $e) { if ($pdo->inTransaction()) $pdo->rollBack(); throw $e; }
+            $job = row("SELECT * FROM jobs WHERE uid=?", [$uid]);
+
+            try {
+                $input = build_input($model['input_template'], [
+                    'prompt' => $final, 'negative' => $negative, 'duration' => $duration, 'aspect' => $aspect,
+                    'image_url' => $imageFile ? BASE_URL . '/uploads/' . $imageFile : '',
+                ]);
+                $sub = fal_submit($model, $input, $uid);
+                q("UPDATE jobs SET fal_request_id=?, status_url=?, response_url=?, updated_at=? WHERE id=?",
+                    [(string)$sub['request_id'], (string)($sub['status_url'] ?? ''), (string)($sub['response_url'] ?? ''), now(), $job['id']]);
+                $job = row("SELECT * FROM jobs WHERE id=?", [$job['id']]);
+            } catch (Throwable $e) {
+                error_log('VIDZORA submit: ' . $e->getMessage());
+                $job = job_fail($job, 'Could not start generation. Your credits were refunded.');
+            }
+            json_out(['ok' => true, 'job' => job_public($job), 'credits' => (int)val("SELECT credits FROM users WHERE id=?", [$u['id']])]);
+        }
+
+        case 'job': {
+            $u = require_user();
+            $job = row("SELECT * FROM jobs WHERE uid=? AND user_id=?", [in_str('id', 24), $u['id']]);
+            if (!$job) fail('Video not found.', 404, 'not_found');
+            $job = job_refresh($job);
+            json_out(['ok' => true, 'job' => job_public($job), 'credits' => (int)val("SELECT credits FROM users WHERE id=?", [$u['id']])]);
+        }
+
+        case 'jobs': {
+            $u = require_user();
+            $before = (int)(input()['before'] ?? 0);
+            $rows = $before > 0
+                ? q("SELECT * FROM jobs WHERE user_id=? AND hidden=0 AND id < ? ORDER BY id DESC LIMIT 30", [$u['id'], $before])->fetchAll()
+                : q("SELECT * FROM jobs WHERE user_id=? AND hidden=0 ORDER BY id DESC LIMIT 30", [$u['id']])->fetchAll();
+            $n = 0;
+            foreach ($rows as &$r) { if (in_array($r['status'], ['queued', 'processing'], true) && $n++ < 3) $r = job_refresh($r); }
+            $out = array_map('job_public', $rows);
+            $last = $rows ? (int)end($rows)['id'] : 0;
+            json_out(['ok' => true, 'jobs' => $out, 'next' => count($rows) === 30 ? $last : 0,
+                'credits' => (int)val("SELECT credits FROM users WHERE id=?", [$u['id']])]);
+        }
+
+        case 'delete_job': {
+            $u = require_user();
+            $job = row("SELECT * FROM jobs WHERE uid=? AND user_id=?", [in_str('id', 24), $u['id']]);
+            if (!$job) fail('Video not found.', 404, 'not_found');
+            if ($job['local_file']) @unlink(VIDEO_DIR . '/' . $job['local_file']);
+            q("UPDATE jobs SET hidden=1 WHERE id=?", [$job['id']]);
+            json_out(['ok' => true]);
+        }
+
+        case 'report': {
+            $u = require_user();
+            $job = row("SELECT * FROM jobs WHERE uid=?", [in_str('id', 24)]);
+            if (!$job) fail('Video not found.', 404, 'not_found');
+            q("INSERT INTO reports (job_id, user_id, reason, created_at) VALUES (?,?,?,?)", [$job['id'], $u['id'], in_str('reason', 500) ?: 'unspecified', now()]);
+            json_out(['ok' => true]);
+        }
+
+        case 'ledger': {
+            $u = require_user();
+            $rows = q("SELECT delta, balance_after, reason, ref, created_at FROM ledger WHERE user_id=? ORDER BY id DESC LIMIT 100", [$u['id']])->fetchAll();
+            foreach ($rows as &$r) { $r['delta'] = (int)$r['delta']; $r['balance_after'] = (int)$r['balance_after']; }
+            json_out(['ok' => true, 'items' => $rows]);
+        }
+
+        case 'play_verify': {
+            $u = require_user();
+            rate_limit('play:' . $u['id'], 40, 3600);
+            $prod = row("SELECT * FROM products WHERE product_id=? AND kind IN ('consumable','subscription')", [in_str('product_id', 100)]);
+            $token = in_str('purchase_token', 4000);
+            if (!$prod || $token === '') fail('Unknown product.', 400, 'bad_product');
+            try {
+                $res = $prod['kind'] === 'subscription' ? verify_play_subscription($u, $prod, $token) : verify_play_consumable($u, $prod, $token);
+            } catch (RuntimeException $e) {
+                error_log('VIDZORA play: ' . $e->getMessage());
+                fail('Purchase check is temporarily unavailable. Your purchase is safe — it will be added automatically when you reopen the app.', 503, 'play_unavailable');
+            }
+            json_out(['ok' => true, 'result' => $res, 'user' => user_public($u)]);
+        }
+
+        case 'fal_webhook': {
+            if (!hash_equals(WEBHOOK_SECRET, (string)($_GET['k'] ?? ''))) fail('forbidden', 403);
+            $job = row("SELECT * FROM jobs WHERE uid=?", [(string)($_GET['job'] ?? '')]);
+            $payload = json_decode(file_get_contents('php://input') ?: '', true);
+            if ($job && (!is_array($payload) || ($payload['request_id'] ?? '') === $job['fal_request_id'])) {
+                job_refresh($job, true);   // never trust the payload: re-read the result from fal
+            }
+            json_out(['ok' => true]);
+        }
+
+        case 'cron': {   // optional: call every 5 min → https://.../api.php?action=cron&k=WEBHOOK_SECRET
+            if (!hash_equals(WEBHOOK_SECRET, (string)($_GET['k'] ?? ''))) fail('forbidden', 403);
+            $n = 0;
+            foreach (q("SELECT * FROM jobs WHERE status IN ('queued','processing') ORDER BY id LIMIT 50")->fetchAll() as $j) { job_refresh($j, true); $n++; }
+            foreach (q("SELECT * FROM mm_orders WHERE status='pending' AND created_at > ? LIMIT 30", [gmdate('Y-m-d H:i:s', time() - 86400)])->fetchAll() as $o) mm_check_order($o);
+            q("UPDATE mm_orders SET status='failed' WHERE status='pending' AND created_at < ?", [gmdate('Y-m-d H:i:s', time() - 86400)]);
+            setting_set('cron_last', now());
+            json_out(['ok' => true, 'refreshed' => $n]);
+        }
+
+        case 'mm_webhook': {
+            $raw = file_get_contents('php://input') ?: '';
+            $j = json_decode($raw, true);
+            if (!is_array($j)) $j = $_POST;
+            $oid = (string)(deep_find($j, ['order_id', 'orderId']) ?? '');
+            if ($oid !== '') { $o = row("SELECT * FROM mm_orders WHERE gateway_order_id=?", [$oid]); if ($o) mm_check_order($o); } // verified against SonicPesa, never trusted
+            json_out(['ok' => true]);
+        }
+
+        case 'mm_check': {   // used by the web top-up page (session login)
+            web_session();
+            $wu = $_SESSION['web_uid'] ?? 0;
+            $o = row("SELECT * FROM mm_orders WHERE ref=? AND user_id=?", [in_str('ref', 40), $wu]);
+            if (!$o) fail('Order not found', 404);
+            $o = mm_check_order($o);
+            json_out(['ok' => true, 'status' => $o['status'], 'credits' => (int)val("SELECT credits FROM users WHERE id=?", [$wu])]);
+        }
+
+        default:
+            fail('Unknown action', 404, 'unknown_action');
+        }
+    } catch (PDOException $e) {
+        error_log('VIDZORA DB: ' . $e->getMessage());
+        if (($_GET['page'] ?? '') !== '') { echo 'Database error. Check DB settings in api.php.'; exit; }
+        fail('Server database error. Please try again.', 500, 'server_error');
+    } catch (Throwable $e) {
+        error_log('VIDZORA: ' . $e->getMessage() . ' @' . $e->getLine());
+        if (($_GET['page'] ?? '') !== '') { echo 'Server error.'; exit; }
+        fail('Server error. Please try again.', 500, 'server_error');
     }
-} catch (PDOException $e) {
-    error_log('VIDZORA DB: ' . $e->getMessage());
-    if (($_GET['page'] ?? '') !== '') { echo 'Database error. Check DB settings in api.php.'; exit; }
-    fail('Server database error. Please try again.', 500, 'server_error');
-} catch (Throwable $e) {
-    error_log('VIDZORA: ' . $e->getMessage() . ' @' . $e->getLine());
-    if (($_GET['page'] ?? '') !== '') { echo 'Server error.'; exit; }
-    fail('Server error. Please try again.', 500, 'server_error');
 }
 
 function delete_user(int $uid): void {
@@ -1124,7 +1131,7 @@ function render_page(string $page): void {
         case 'terms': page_terms(); return;
         case 'delete-account': page_delete_account(); return;
         case 'topup': page_topup(); return;
-        case 'admin': page_admin(); return;
+        case 'admin': header('Location: admin.php'); return;
         default:
             page_head('AI Video Studio');
             echo '<div class="card" style="text-align:center;padding:60px 20px"><h1 class="brand" style="font-size:42px;margin:0">' . APP_NAME . '</h1>
@@ -1260,212 +1267,4 @@ function page_topup(): void {
     echo '</div><br><label>' . $T('Namba ya simu (M-Pesa, Airtel Money, Mixx by Yas, HaloPesa)', 'Phone number (M-Pesa, Airtel Money, Mixx by Yas, HaloPesa)') . '</label>
     <input name="phone" inputmode="tel" placeholder="07XXXXXXXX" required><button class="btn">' . $T('LIPIA SASA', 'PAY NOW') . '</button></form></div>';
     page_foot();
-}
-
-// ---------------------------------- admin -----------------------------------
-function page_admin(): void {
-    web_session();
-    if (($_GET['logout'] ?? '') === '1') { $_SESSION['admin'] = false; }
-    if (empty($_SESSION['admin'])) {
-        $err = '';
-        if ($_SERVER['REQUEST_METHOD'] === 'POST' && csrf_ok()) {
-            rate_limit('admin:' . client_ip(), 8, 900);
-            if (hash_equals(ADMIN_USER, (string)($_POST['u'] ?? '')) && hash_equals(ADMIN_PASSWORD, (string)($_POST['p'] ?? '')) && ADMIN_PASSWORD !== 'CHANGE_ME_STRONG_PASSWORD') {
-                session_regenerate_id(true); $_SESSION['admin'] = true; header('Location: ?page=admin'); exit;
-            }
-            $err = ADMIN_PASSWORD === 'CHANGE_ME_STRONG_PASSWORD' ? 'Set ADMIN_PASSWORD in api.php first.' : 'Wrong login.';
-        }
-        page_head('Admin');
-        echo '<div class="card" style="max-width:420px;margin:80px auto"><h2 class="brand">' . APP_NAME . ' Admin</h2>' . ($err ? '<div class="msg">' . h($err) . '</div>' : '') .
-            '<form method="post">' . csrf_field() . '<input name="u" placeholder="Username"><input name="p" type="password" placeholder="Password"><button class="btn">Log in</button></form></div>';
-        page_foot(); return;
-    }
-    $tab = $_GET['tab'] ?? 'dash';
-    $flash = '';
-    if ($_SERVER['REQUEST_METHOD'] === 'POST') {
-        if (!csrf_ok()) { $flash = 'Session expired, try again.'; }
-        else $flash = admin_post((string)($_POST['op'] ?? ''));
-    }
-    page_head('Admin');
-    $tabs = ['dash' => 'Dashboard', 'users' => 'Users', 'jobs' => 'Videos', 'reports' => 'Reports', 'models' => 'AI Models', 'products' => 'Products', 'payments' => 'Payments', 'settings' => 'Settings'];
-    echo '<h2 class="brand" style="margin:0 0 10px">' . APP_NAME . ' · Admin</h2><nav>';
-    foreach ($tabs as $k => $v) echo '<a href="?page=admin&tab=' . $k . '" class="' . ($tab === $k ? 'on' : '') . '">' . $v . '</a>';
-    echo '<a href="?page=admin&logout=1">Log out</a></nav>';
-    if ($flash) echo '<div class="msg">' . h($flash) . '</div>';
-    $F = csrf_field();
-
-    switch ($tab) {
-    case 'users':
-        $s = trim((string)($_GET['s'] ?? ''));
-        $rows = $s !== '' ? q("SELECT * FROM users WHERE email LIKE ? OR name LIKE ? OR id=? ORDER BY id DESC LIMIT 100", ["%$s%", "%$s%", (int)$s])->fetchAll()
-                          : q("SELECT * FROM users ORDER BY id DESC LIMIT 100")->fetchAll();
-        echo '<div class="card"><form><input type="hidden" name="page" value="admin"><input type="hidden" name="tab" value="users"><input name="s" value="' . h($s) . '" placeholder="Search email, name or id"></form>
-        <table><tr><th>ID</th><th>User</th><th>Credits</th><th>PRO until</th><th>Joined</th><th>Actions</th></tr>';
-        foreach ($rows as $u) {
-            echo '<tr><td>' . $u['id'] . '</td><td>' . h($u['email']) . '<br><span class="mute">' . h($u['name']) . ' · ' . h($u['lang']) . '</span>' . ((int)$u['is_banned'] ? ' <span class="tag bad">BANNED</span>' : '') . '</td>
-            <td><b>' . (int)$u['credits'] . '</b></td><td>' . h($u['pro_until'] ?: '—') . '</td><td>' . h($u['created_at']) . '</td><td>
-            <form method="post" style="display:flex;gap:6px">' . $F . '<input type="hidden" name="op" value="credit"><input type="hidden" name="uid" value="' . $u['id'] . '"><input name="delta" placeholder="+/- credits" style="width:110px;margin:0"><button class="btn s">Apply</button></form>
-            <form method="post" style="margin-top:6px">' . $F . '<input type="hidden" name="op" value="ban"><input type="hidden" name="uid" value="' . $u['id'] . '"><button class="btn s ' . ((int)$u['is_banned'] ? 'g' : 'r') . '">' . ((int)$u['is_banned'] ? 'Unban' : 'Ban') . '</button></form></td></tr>';
-        }
-        echo '</table></div>'; break;
-
-    case 'jobs':
-        $st = $_GET['st'] ?? '';
-        $rows = in_array($st, ['queued', 'processing', 'completed', 'failed'], true)
-            ? q("SELECT j.*, u.email FROM jobs j LEFT JOIN users u ON u.id=j.user_id WHERE j.status=? ORDER BY j.id DESC LIMIT 100", [$st])->fetchAll()
-            : q("SELECT j.*, u.email FROM jobs j LEFT JOIN users u ON u.id=j.user_id ORDER BY j.id DESC LIMIT 100")->fetchAll();
-        echo '<div class="card"><p>Filter: <a href="?page=admin&tab=jobs">all</a> · <a href="?page=admin&tab=jobs&st=processing">processing</a> · <a href="?page=admin&tab=jobs&st=completed">completed</a> · <a href="?page=admin&tab=jobs&st=failed">failed</a></p>
-        <table><tr><th>Video</th><th>User</th><th>Model</th><th>Prompt</th><th>Cost</th><th>Status</th><th></th></tr>';
-        foreach ($rows as $j) {
-            $v = $j['local_file'] ? BASE_URL . '/videos/' . $j['local_file'] : $j['video_url'];
-            $tag = ['completed' => 'ok', 'failed' => 'bad'][$j['status']] ?? 'w';
-            echo '<tr><td>' . h($j['uid']) . '<br><span class="mute">' . h($j['created_at']) . '</span></td><td>' . h($j['email']) . '</td><td>' . h($j['model_code']) . '<br>' . h($j['duration']) . 's ' . h($j['aspect']) . '</td>
-            <td style="max-width:320px">' . h(mb_substr($j['prompt'], 0, 200)) . ($j['error'] ? '<br><span style="color:#f87171">' . h($j['error']) . '</span>' : '') . '</td><td>' . (int)$j['cost'] . ((int)$j['refunded'] ? ' <span class="tag">refunded</span>' : '') . '</td>
-            <td><span class="tag ' . $tag . '">' . h($j['status']) . '</span>' . ((int)$j['hidden'] ? ' <span class="tag">hidden</span>' : '') . '</td><td>' . ($v && $j['status'] === 'completed' ? '<a href="' . h($v) . '" target="_blank">▶ View</a><br>' : '') .
-            '<form method="post">' . $F . '<input type="hidden" name="op" value="hide"><input type="hidden" name="jid" value="' . $j['id'] . '"><button class="btn s g">Hide</button></form></td></tr>';
-        }
-        echo '</table></div>'; break;
-
-    case 'reports':
-        $rows = q("SELECT r.*, j.uid, j.prompt, j.video_url, j.local_file, j.hidden, u.email FROM reports r LEFT JOIN jobs j ON j.id=r.job_id LEFT JOIN users u ON u.id=r.user_id ORDER BY r.status='open' DESC, r.id DESC LIMIT 100")->fetchAll();
-        echo '<div class="card"><p class="mute">Google Play requires you to review reports of AI-generated content.</p><table><tr><th>When</th><th>Reporter</th><th>Video</th><th>Reason</th><th>Status</th><th></th></tr>';
-        foreach ($rows as $r) {
-            $v = $r['local_file'] ? BASE_URL . '/videos/' . $r['local_file'] : $r['video_url'];
-            echo '<tr><td>' . h($r['created_at']) . '</td><td>' . h($r['email']) . '</td><td>' . h($r['uid']) . ' ' . ($v ? '<a href="' . h($v) . '" target="_blank">▶</a>' : '') . '<br><span class="mute">' . h(mb_substr((string)$r['prompt'], 0, 120)) . '</span></td><td>' . h($r['reason']) . '</td><td>' . h($r['status']) . '</td><td>
-            <form method="post">' . $F . '<input type="hidden" name="op" value="report_close"><input type="hidden" name="rid" value="' . $r['id'] . '"><input type="hidden" name="jid" value="' . (int)$r['job_id'] . '">
-            <button class="btn s r" name="hide" value="1">Hide video + close</button> <button class="btn s g">Close</button></form></td></tr>';
-        }
-        echo '</table></div>'; break;
-
-    case 'models':
-        $rows = q("SELECT * FROM models ORDER BY sort, id")->fetchAll();
-        echo '<div class="card"><p class="mute">Placeholders for the input template: {prompt} {negative} {image_url} {duration} {duration_int} {aspect}. Empty values are left out so the model default is used.
-        Check each model\'s input schema on its fal.ai API page. Cost = credits/sec × seconds.</p>';
-        $rows[] = ['id' => 0, 'code' => '', 'name' => '', 'mode' => 't2v', 'endpoint' => '', 'input_template' => '{"prompt":"{prompt}"}', 'durations' => '["5"]', 'aspects' => '[]', 'credits_per_sec' => 10, 'pro_only' => 0, 'active' => 1, 'badge' => '', 'description' => '', 'sort' => 50];
-        foreach ($rows as $m) {
-            echo '<form method="post" class="card" style="background:#0d0b18">' . $F . '<input type="hidden" name="op" value="model"><input type="hidden" name="id" value="' . $m['id'] . '">
-            <b>' . ($m['id'] ? h($m['name']) : '➕ Add new model') . '</b><div class="grid">
-            <div><label>Code</label><input name="code" value="' . h($m['code']) . '"></div><div><label>Name</label><input name="name" value="' . h($m['name']) . '"></div>
-            <div><label>Mode</label><select name="mode"><option value="t2v"' . ($m['mode'] === 't2v' ? ' selected' : '') . '>Text → Video</option><option value="i2v"' . ($m['mode'] === 'i2v' ? ' selected' : '') . '>Image → Video</option></select></div>
-            <div><label>Credits / second</label><input name="cps" value="' . (int)$m['credits_per_sec'] . '"></div><div><label>Badge</label><input name="badge" value="' . h($m['badge']) . '"></div><div><label>Sort</label><input name="sort" value="' . (int)$m['sort'] . '"></div></div>
-            <label>fal endpoint id</label><input name="endpoint" value="' . h($m['endpoint']) . '"><label>Description</label><input name="description" value="' . h($m['description']) . '">
-            <label>Input template (JSON)</label><textarea name="tpl">' . h($m['input_template']) . '</textarea>
-            <div class="grid"><div><label>Durations (JSON)</label><input name="durations" value="' . h($m['durations']) . '"></div><div><label>Aspect ratios (JSON)</label><input name="aspects" value="' . h($m['aspects']) . '"></div></div>
-            <label><input type="checkbox" name="pro_only" value="1" style="width:auto"' . ((int)$m['pro_only'] ? ' checked' : '') . '> PRO only</label> &nbsp;
-            <label><input type="checkbox" name="active" value="1" style="width:auto"' . ((int)$m['active'] ? ' checked' : '') . '> Active</label><br><br><button class="btn s">Save</button></form>';
-        }
-        echo '</div>'; break;
-
-    case 'products':
-        $rows = q("SELECT * FROM products ORDER BY kind, sort, id")->fetchAll();
-        echo '<div class="card"><p class="mute">consumable / subscription IDs must match the products you create in Google Play Console. "web" packs are sold only on the mobile money top-up page (TZS price). Subscription credits are given once per billing period.</p>';
-        $rows[] = ['id' => 0, 'product_id' => '', 'kind' => 'consumable', 'credits' => 0, 'title' => '', 'price_tzs' => 0, 'badge' => '', 'active' => 1, 'sort' => 50];
-        foreach ($rows as $p) {
-            echo '<form method="post" class="card" style="background:#0d0b18">' . $F . '<input type="hidden" name="op" value="product"><input type="hidden" name="id" value="' . $p['id'] . '"><div class="grid">
-            <div><label>Product ID</label><input name="product_id" value="' . h($p['product_id']) . '"' . ($p['id'] ? ' readonly' : ' placeholder="new product id"') . '></div>
-            <div><label>Kind</label><select name="kind">' . implode('', array_map(fn($k) => '<option' . ($p['kind'] === $k ? ' selected' : '') . '>' . $k . '</option>', ['consumable', 'subscription', 'web'])) . '</select></div>
-            <div><label>Credits</label><input name="credits" value="' . (int)$p['credits'] . '"></div><div><label>Title</label><input name="title" value="' . h($p['title']) . '"></div>
-            <div><label>Price TZS (web only)</label><input name="price_tzs" value="' . (int)$p['price_tzs'] . '"></div><div><label>Badge</label><input name="badge" value="' . h($p['badge']) . '"></div></div>
-            <label><input type="checkbox" name="active" value="1" style="width:auto"' . ((int)$p['active'] ? ' checked' : '') . '> Active</label> &nbsp; <button class="btn s">' . ($p['id'] ? 'Save' : 'Add product') . '</button></form>';
-        }
-        echo '</div>'; break;
-
-    case 'payments':
-        echo '<div class="card"><h3>Google Play</h3><table><tr><th>When</th><th>User</th><th>Product</th><th>Order</th><th>Credits</th></tr>';
-        foreach (q("SELECT p.*, u.email FROM purchases p LEFT JOIN users u ON u.id=p.user_id ORDER BY p.id DESC LIMIT 60")->fetchAll() as $p)
-            echo '<tr><td>' . h($p['created_at']) . '</td><td>' . h($p['email'] ?? 'deleted') . '</td><td>' . h($p['product_id']) . '</td><td>' . h($p['order_id']) . '</td><td>' . (int)$p['credits'] . '</td></tr>';
-        echo '</table></div><div class="card"><h3>Mobile money (web)</h3><table><tr><th>When</th><th>User</th><th>Ref</th><th>Phone</th><th>TZS</th><th>Credits</th><th>Status</th></tr>';
-        foreach (q("SELECT m.*, u.email FROM mm_orders m LEFT JOIN users u ON u.id=m.user_id ORDER BY m.id DESC LIMIT 60")->fetchAll() as $o) {
-            $tag = ['paid' => 'ok', 'failed' => 'bad'][$o['status']] ?? 'w';
-            echo '<tr><td>' . h($o['created_at']) . '</td><td>' . h($o['email'] ?? 'deleted') . '</td><td>' . h($o['ref']) . '</td><td>' . h($o['phone']) . '</td><td>' . number_format((int)$o['amount']) . '</td><td>' . (int)$o['credits'] . '</td><td><span class="tag ' . $tag . '">' . h($o['status']) . '</span>' .
-                ($o['status'] === 'pending' ? '<form method="post" style="display:inline">' . $F . '<input type="hidden" name="op" value="mm_recheck"><input type="hidden" name="oid" value="' . $o['id'] . '"> <button class="btn s g">Re-check</button></form>' : '') . '</td></tr>';
-        }
-        echo '</table></div>'; break;
-
-    case 'settings':
-        $keys = [
-            'signup_credits' => 'Free credits on sign-up', 'ad_reward_credits' => 'Credits per rewarded ad', 'ad_daily_limit' => 'Rewarded ads per user per day',
-            'admob_rewarded_android' => 'AdMob rewarded ad unit ID (Android)', 'max_jobs_running' => 'Max videos generating at once (free users; PRO +2)',
-            'max_signups_per_device' => 'Sign-ups per device that still get the bonus', 'min_app_version' => 'Minimum app version (forces update)',
-            'auto_translate' => 'Auto-translate non-English prompts (1/0, needs OpenRouter key)', 'store_videos' => 'Copy finished videos to this server (1/0)',
-            'support_whatsapp' => 'Support WhatsApp number', 'blocked_words' => 'Blocked prompt words (comma separated)', 'maintenance' => 'Maintenance message (empty = off)',
-        ];
-        echo '<form method="post" class="card">' . $F . '<input type="hidden" name="op" value="settings">';
-        foreach ($keys as $k => $label) {
-            echo '<label>' . h($label) . '</label>' . ($k === 'blocked_words' ? '<textarea name="s[' . $k . ']">' . h(setting($k)) . '</textarea>' : '<input name="s[' . $k . ']" value="' . h(setting($k)) . '">');
-        }
-        echo '<button class="btn">Save settings</button></form>
-        <div class="card"><h3>Status</h3><ul>
-        <li>fal.ai key: ' . (FAL_KEY ? '✅ set' : '❌ missing') . '</li><li>Play service account: ' . (is_file(GOOGLE_SA_FILE) ? '✅ found' : '❌ missing') . '</li>
-        <li>OpenRouter (translate/enhance): ' . (OPENROUTER_KEY ? '✅ set' : '— off') . '</li><li>SonicPesa: ' . (SONICPESA_API_KEY ? '✅ set' : '— off') . '</li>
-        <li>Webhook/cron secret: ' . (WEBHOOK_SECRET !== 'CHANGE_ME_LONG_RANDOM_STRING' ? '✅ set' : '❌ change it') . '</li></ul>
-        <p class="mute">Cron (every 5 min): <code>' . h(BASE_URL . '/api.php?action=cron&k=' . WEBHOOK_SECRET) . '</code><br>
-        AdMob SSV callback URL: <code>' . h(BASE_URL . '/api.php/admob-ssv') . '</code><br>SonicPesa webhook: <code>' . h(BASE_URL . '/api.php?action=mm_webhook') . '</code></p></div>';
-        break;
-
-    default:
-        $today = gmdate('Y-m-d 00:00:00');
-        $s = [
-            'Users' => val("SELECT COUNT(*) FROM users"), 'New today' => val("SELECT COUNT(*) FROM users WHERE created_at>=?", [$today]),
-            'PRO members' => val("SELECT COUNT(*) FROM users WHERE pro_until > UTC_TIMESTAMP()"),
-            'Videos today' => val("SELECT COUNT(*) FROM jobs WHERE created_at>=?", [$today]),
-            'Generating now' => val("SELECT COUNT(*) FROM jobs WHERE status IN ('queued','processing')"),
-            'Failed today' => val("SELECT COUNT(*) FROM jobs WHERE status='failed' AND created_at>=?", [$today]),
-            'Credits spent today' => (int)val("SELECT COALESCE(-SUM(delta),0) FROM ledger WHERE reason='generate' AND created_at>=?", [$today]) - (int)val("SELECT COALESCE(SUM(delta),0) FROM ledger WHERE reason='refund' AND created_at>=?", [$today]),
-            'Play purchases today' => val("SELECT COUNT(*) FROM purchases WHERE created_at>=? AND user_id>0", [$today]),
-            'Mobile money today (TZS)' => number_format((int)val("SELECT COALESCE(SUM(amount),0) FROM mm_orders WHERE status='paid' AND paid_at>=?", [$today])),
-            'Open reports' => val("SELECT COUNT(*) FROM reports WHERE status='open'"),
-        ];
-        echo '<div class="grid" style="margin-top:14px">';
-        foreach ($s as $k => $v) echo '<div class="card stat"><span class="mute">' . h($k) . '</span><b>' . h($v) . '</b></div>';
-        echo '</div><div class="card"><h3>Latest videos</h3><table><tr><th>When</th><th>Model</th><th>Prompt</th><th>Status</th></tr>';
-        foreach (q("SELECT * FROM jobs ORDER BY id DESC LIMIT 12")->fetchAll() as $j) echo '<tr><td>' . h($j['created_at']) . '</td><td>' . h($j['model_code']) . '</td><td>' . h(mb_substr($j['prompt'], 0, 110)) . '</td><td>' . h($j['status']) . '</td></tr>';
-        echo '</table></div>';
-    }
-    page_foot();
-}
-
-function admin_post(string $op): string {
-    switch ($op) {
-        case 'credit':
-            $d = (int)($_POST['delta'] ?? 0); $uid = (int)($_POST['uid'] ?? 0);
-            if (!$d || !$uid) return 'Enter a number like 100 or -50.';
-            if ($d < 0) { $bal = (int)val("SELECT credits FROM users WHERE id=?", [$uid]); $d = -min(-$d, $bal); if (!$d) return 'User has no credits.'; }
-            credit_change($uid, $d, 'admin', 'admin panel');
-            return "Credits updated ($d).";
-        case 'ban':
-            q("UPDATE users SET is_banned = 1 - is_banned WHERE id=?", [(int)$_POST['uid']]);
-            q("DELETE FROM sessions WHERE user_id=? AND (SELECT is_banned FROM users WHERE id=?)=1", [(int)$_POST['uid'], (int)$_POST['uid']]);
-            return 'User updated.';
-        case 'hide':
-            q("UPDATE jobs SET hidden=1 WHERE id=?", [(int)$_POST['jid']]); return 'Video hidden from the user\'s library.';
-        case 'report_close':
-            if (!empty($_POST['hide'])) q("UPDATE jobs SET hidden=1 WHERE id=?", [(int)$_POST['jid']]);
-            q("UPDATE reports SET status='closed' WHERE id=?", [(int)$_POST['rid']]); return 'Report closed.';
-        case 'model':
-            $tpl = (string)($_POST['tpl'] ?? '');
-            if (!is_array(json_decode($tpl, true))) return 'Input template must be valid JSON.';
-            foreach (['durations', 'aspects'] as $k) if (!is_array(json_decode((string)($_POST[$k] ?? ''), true))) return "$k must be a JSON list, e.g. [\"5\",\"10\"].";
-            $code = preg_replace('/[^a-z0-9_]/i', '', (string)$_POST['code']);
-            if (!$code || empty($_POST['endpoint'])) return 'Code and endpoint are required.';
-            $vals = [$code, trim((string)$_POST['name']), $_POST['mode'] === 'i2v' ? 'i2v' : 't2v', trim((string)$_POST['endpoint']), $tpl, (string)$_POST['durations'], (string)$_POST['aspects'],
-                max(1, (int)$_POST['cps']), empty($_POST['pro_only']) ? 0 : 1, empty($_POST['active']) ? 0 : 1, trim((string)$_POST['badge']), trim((string)$_POST['description']), (int)$_POST['sort']];
-            if ((int)$_POST['id']) { $vals[] = (int)$_POST['id']; q("UPDATE models SET code=?,name=?,mode=?,endpoint=?,input_template=?,durations=?,aspects=?,credits_per_sec=?,pro_only=?,active=?,badge=?,description=?,sort=? WHERE id=?", $vals); }
-            else q("INSERT INTO models (code,name,mode,endpoint,input_template,durations,aspects,credits_per_sec,pro_only,active,badge,description,sort) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)", $vals);
-            return 'Model saved.';
-        case 'product':
-            $kind = in_array($_POST['kind'] ?? '', ['consumable', 'subscription', 'web'], true) ? $_POST['kind'] : 'consumable';
-            $vals = [$kind, max(0, (int)$_POST['credits']), trim((string)$_POST['title']), max(0, (int)$_POST['price_tzs']), trim((string)$_POST['badge']), empty($_POST['active']) ? 0 : 1];
-            if ((int)$_POST['id']) { $vals[] = (int)$_POST['id']; q("UPDATE products SET kind=?,credits=?,title=?,price_tzs=?,badge=?,active=? WHERE id=?", $vals); }
-            else { $pid = preg_replace('/[^a-z0-9_.]/i', '', (string)$_POST['product_id']); if (!$pid) return 'Product ID required.'; q("INSERT INTO products (kind,credits,title,price_tzs,badge,active,product_id) VALUES (?,?,?,?,?,?,?)", array_merge($vals, [$pid])); }
-            return 'Product saved.';
-        case 'mm_recheck':
-            $o = row("SELECT * FROM mm_orders WHERE id=?", [(int)$_POST['oid']]);
-            if ($o) { $o = mm_check_order($o); return 'Order is now: ' . $o['status']; }
-            return 'Order not found.';
-        case 'settings':
-            foreach ((array)($_POST['s'] ?? []) as $k => $v) setting_set(preg_replace('/[^a-z0-9_]/', '', (string)$k), trim((string)$v));
-            return 'Settings saved.';
-    }
-    return '';
 }

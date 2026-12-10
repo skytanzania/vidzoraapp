@@ -33,6 +33,7 @@ SET FOREIGN_KEY_CHECKS = 0;
 --  mm_orders  mobile money (SonicPesa) top-up orders from the website
 --  reports    user reports of generated videos (Google Play AI-content policy)
 --  attempts   rate-limit counters (login, sign-up, generate…)
+--  admins, admin_log   admin panel staff and activity (see below)
 -- ---------------------------------------------------------------------
 
 
@@ -223,6 +224,41 @@ CREATE TABLE IF NOT EXISTS `users` (
   UNIQUE KEY `email` (`email`),
   KEY `device_id` (`device_id`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+-- ---------------------------------------------------------------------
+--  ADMIN PANEL (admin.php)
+--  admins     staff accounts (owner / admin / support / finance)
+--  admin_log  everything staff did in the panel
+--  The first owner account is created on admin.php's first visit.
+-- ---------------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS `admins` (
+  `id` int(11) NOT NULL AUTO_INCREMENT,
+  `username` varchar(60) NOT NULL,
+  `name` varchar(120) NOT NULL DEFAULT '',
+  `pass_hash` varchar(255) NOT NULL,
+  `role` enum('owner','admin','support','finance') NOT NULL DEFAULT 'support',
+  `active` tinyint(4) NOT NULL DEFAULT 1,
+  `last_login` datetime DEFAULT NULL,
+  `last_ip` varchar(45) NOT NULL DEFAULT '',
+  `created_at` datetime NOT NULL,
+  PRIMARY KEY (`id`),
+  UNIQUE KEY `username` (`username`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE IF NOT EXISTS `admin_log` (
+  `id` bigint(20) NOT NULL AUTO_INCREMENT,
+  `admin_id` int(11) NOT NULL,
+  `admin_name` varchar(60) NOT NULL DEFAULT '',
+  `action` varchar(60) NOT NULL,
+  `detail` varchar(1000) NOT NULL DEFAULT '',
+  `ip` varchar(45) NOT NULL DEFAULT '',
+  `created_at` datetime NOT NULL,
+  PRIMARY KEY (`id`),
+  KEY `admin_id` (`admin_id`),
+  KEY `created_at` (`created_at`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+INSERT IGNORE INTO `settings` (`k`, `v`) VALUES ('admin_schema','2');
 
 -- ---------------------------------------------------------------------
 --  STARTING DATA
